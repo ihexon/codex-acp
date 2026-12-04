@@ -47,9 +47,7 @@ import {
     storedSessionError,
 } from "./CodexThreadErrors";
 import {requiresLogout} from "./CodexErrorExplanations";
-import {DELETE_RECEIPT_CAPABILITY, OUTPUTS_CAPABILITY, OUTPUTS_LIST, OUTPUTS_READ, outputSession, type SessionOutputs} from "./SessionOutputs";
 import {HISTORY_PAGE_SIZE, SESSION_HISTORY_CAPABILITY, type RecentHistory} from "./SessionHistoryPage";
-import {isMissingThreadError} from "./SessionIndexMutations";
 import {type CodexConnection} from "./CodexJsonRpcConnection";
 import {AppServerRecovery, recoveryLimitsFromEnv} from "./app-server-recovery/AppServerRecovery";
 import {
@@ -1098,10 +1096,7 @@ export class CodexAcpServer {
             steering: {
                 supported: true,
             },
-            ...(this.codexAcpClient.sessionOutputs ? {[OUTPUTS_CAPABILITY]: {version: 1}} : {}),
             ...(protocolVersion === 2 ? {[SESSION_HISTORY_CAPABILITY]: {version: 1}} : {}),
-            ...(protocolVersion === 2 && this.codexAcpClient.sessionOutputs && this.codexAcpClient.getHomePath()
-                ? {[DELETE_RECEIPT_CAPABILITY]: {version: 1}} : {}),
             [SESSION_READ_META_KEY]: sessionReadCapability(),
             ...(this.capabilities.airClient ? {
                 [JETBRAINS_META_KEY]: {
@@ -1146,18 +1141,6 @@ export class CodexAcpServer {
         } catch (error) {
             logger.error("Failed to publish session output links", error);
         }
-    }
-
-    listSessionOutputs(sessionId: string) {
-        const outputs = this.codexAcpClient.sessionOutputs;
-        if (!outputs) throw RequestError.methodNotFound(OUTPUTS_LIST);
-        return outputs.list(sessionId);
-    }
-
-    readSessionOutput(params: Parameters<SessionOutputs["read"]>[0]) {
-        const outputs = this.codexAcpClient.sessionOutputs;
-        if (!outputs) throw RequestError.methodNotFound(OUTPUTS_READ);
-        return outputs.read(params);
     }
 
     async listHooks(cwd: string): Promise<HooksListEntry> {
@@ -2767,35 +2750,18 @@ export class CodexAcpServer {
         if (appServer) await appServer;
         logger.log("Deleting session...", {sessionId: params.sessionId});
         const sessionId = params.sessionId;
-        const outputs = this.codexAcpClient.sessionOutputs;
-        const home = this.codexAcpClient.getHomePath();
-        const receipt = this.protocolVersion === 2 && outputs && home && params._meta?.[DELETE_RECEIPT_CAPABILITY] === true;
-        if (outputs && !outputSession.safeParse(params).success) {
-            throw RequestError.invalidParams(undefined, "Invalid session ID");
-        }
         const shouldCloseLocalSession = this.hasLocalSession(sessionId);
 
         this.beginSessionCloseFence(sessionId);
         try {
-            if (receipt && !await outputs.prepareDeletion(home, sessionId, () => this.runWithProcessCheck(async () => {
-                try {
-                    const {thread} = await this.codexAcpClient.appServerClient.threadRead({threadId: sessionId, includeTurns: false});
-                    return thread.id === sessionId;
-                } catch (error) {
-                    if (isMissingThreadError(error)) return false;
-                    throw error;
-                }
-            }))) return {_meta: {[DELETE_RECEIPT_CAPABILITY]: {status: "not_found"}}};
-
             if (shouldCloseLocalSession) {
                 await this.closeSession({sessionId});
             } else {
                 this.bumpSessionGeneration(sessionId);
             }
 
-            if (this.sessionIndex.enabled || outputs) {
-                await this.sessionIndex.deleteThread(sessionId, !!outputs || this.protocolVersion === 2 || shouldCloseLocalSession);
-                await outputs?.remove(sessionId);
+            if (this.sessionIndex.enabled || this.codexAcpClient.sessionOutputs) {
+                await this.sessionIndex.deleteThread(sessionId, this.protocolVersion === 2 || shouldCloseLocalSession || !!this.codexAcpClient.sessionOutputs);
             } else {
                 await this.runWithProcessCheck(() => this.codexAcpClient.deleteSession(sessionId));
             }
@@ -2804,7 +2770,7 @@ export class CodexAcpServer {
             this.endSessionCloseFence(sessionId);
         }
 
-        return receipt ? {_meta: {[DELETE_RECEIPT_CAPABILITY]: {status: "deleted"}}} : {};
+        return {};
     }
 
     private hasLocalSession(sessionId: string): boolean {
