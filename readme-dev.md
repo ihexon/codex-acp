@@ -18,6 +18,10 @@ Set `CODEX_PATH` to run a different Codex binary; versions other than the one sp
 - `CODEX_APP_SERVER_SOCKET` places the standalone App Server on a private Unix socket. ACP uses that socket and the local Bot runtime may use it for native file and desktop operations.
 - `CODEX_APP_SERVER_ARGS` is an optional JSON array of additional arguments for the standalone server.
 - `CODEX_APP_SERVER_PID_FILE` records the managed server's PID and exits the adapter when that server exits so the Bot Host owns restart and instance registration.
+- `CODEX_ACP_MANAGED_MODEL` sets the expected model and instance for a Leina Bot.
+  When ACP `initialize` requests `_meta["com.oomol.leina/runtimeModelCheck"] = true`,
+  the adapter reads the effective App Server configuration and returns a verification summary
+  for that instance and target generation.
 - `CODEX_ACP_APP_SERVER_CRASH_LIMIT` - how many crashes of the Codex app-server in the crash window stop its automatic restart (default `5`).
 - `CODEX_ACP_APP_SERVER_CRASH_WINDOW_MS` - the crash window in milliseconds (default `300000`, 5 minutes).
 - `CODEX_ACP_PROMPT_SUGGESTIONS` - set to `false` to turn off the predicted follow-up prompt for AIR. It costs one extra model call per turn on the session's model, mostly from cached context.

@@ -4,6 +4,7 @@ import {CodexEventHandler, type CompletedPlan, failureWasShownAsMessage, Session
 import {attachmentFileUri, desktopAttachmentHistory} from "./DesktopAttachmentHistory";
 import type {CloudTurnControl} from "./CodexCloudPrompt";
 import {callCodexCloudSettings, type CodexCloudSettingsRequest} from "./CodexCloudSettings";
+import {checkManagedModel, MANAGED_MODEL_CHECK} from "./ManagedModelCheck";
 import {ResponseError} from "vscode-jsonrpc/node";
 import {CodexApprovalHandler} from "./permissions/CodexApprovalHandler";
 import {isRecord} from "./permissions/json";
@@ -932,13 +933,21 @@ export class CodexAcpServer {
         if (router instanceof StandardSubagentEventRouter) router.observeWorkEnd(event);
     }
 
+    private async initializeAppServer(params: Pick<acp.InitializeRequest, "clientInfo" | "_meta">): Promise<Record<string, unknown>> {
+        const appServer = this.ensureAppServer();
+        if (appServer) await appServer;
+        await this.runWithProcessCheck(() => this.codexAcpClient.initialize(params));
+        const expected = process.env["CODEX_ACP_MANAGED_MODEL"];
+        if (expected === undefined || params._meta?.[MANAGED_MODEL_CHECK] !== true) return {};
+        const verification = await this.runWithProcessCheck(() => checkManagedModel(this.codexAcpClient.appServerClient, expected));
+        return {[MANAGED_MODEL_CHECK]: verification};
+    }
+
     async initialize(
         _params: acp.InitializeRequest,
     ): Promise<acp.InitializeResponse> {
         logger.log("Initialize request received");
-        const appServer = this.ensureAppServer();
-        if (appServer) await appServer;
-        await this.runWithProcessCheck(() => this.codexAcpClient.initialize(_params));
+        const modelCheck = await this.initializeAppServer(_params);
         this.clientInfo = _params.clientInfo ?? null;
         this.clientCapabilities = _params.clientCapabilities ?? null;
         this.initializeRequest = _params;
@@ -992,7 +1001,7 @@ export class CodexAcpServer {
                 },
             },
             authMethods: getCodexAuthMethods(_params.clientCapabilities),
-            _meta: this.initializeExtensionsMeta(1),
+            _meta: {...this.initializeExtensionsMeta(1), ...modelCheck},
         };
     }
 
@@ -1002,9 +1011,10 @@ export class CodexAcpServer {
         logger.log("Initialize request received", {protocolVersion: params.protocolVersion});
         // Existing capability readers take the v1 shape; v2 fields they read keep their relative path.
         const clientCapabilities = toV1ClientCapabilitiesView(params.capabilities);
-        const appServer = this.ensureAppServer();
-        if (appServer) await appServer;
-        await this.runWithProcessCheck(() => this.codexAcpClient.initialize({clientInfo: params.info}));
+        const modelCheck = await this.initializeAppServer({
+            clientInfo: params.info,
+            ...(params._meta !== undefined && {_meta: params._meta}),
+        });
         this.clientInfo = params.info;
         this.clientCapabilities = clientCapabilities;
         this.initializeRequest = {clientInfo: params.info};
@@ -1050,7 +1060,7 @@ export class CodexAcpServer {
                 },
             },
             authMethods: getCodexAuthMethodsV2(clientCapabilities),
-            _meta: this.initializeExtensionsMeta(2),
+            _meta: {...this.initializeExtensionsMeta(2), ...modelCheck},
         };
     }
 
