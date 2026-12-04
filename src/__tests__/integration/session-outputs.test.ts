@@ -2,21 +2,19 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {mkdir, mkdtemp, realpath, writeFile} from "node:fs/promises";
+import {mkdir, mkdtemp, readFile, realpath, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {pathToFileURL} from "node:url";
 import {Readable, Writable} from "node:stream";
 import {expect, it, vi} from "vitest";
-import {DELETE_RECEIPT_CAPABILITY, OUTPUTS_CAPABILITY, OUTPUTS_LIST, OUTPUTS_READ, type SessionOutput} from "../../SessionOutputs";
-import {randomUUID} from "node:crypto";
 import {removeDirectoryWithRetry, writeCodexHomeConfig} from "../acp-test-utils";
 import {describeIntegration, INTEGRATION_MODEL_ID} from "./integration-fixture";
 import {startMockResponsesServer, textResponse} from "./mock-responses-server";
 import {developerText, findPromptRequest} from "./model-request";
 
 describeIntegration("integration: managed session outputs", () => {
-    it("instructs the model, serves live output bytes and permanently deletes the thread and its outputs", async () => {
+    it("publishes standard resource links and deletes the session while retaining its files", async () => {
         const root = await mkdtemp(join(await realpath(tmpdir()), "acp-managed-"));
         const codexHome = join(root, "codex-home");
         const outputs = join(root, "outputs");
@@ -57,8 +55,7 @@ describeIntegration("integration: managed session outputs", () => {
                 info: {name: "outputs-test", version: "1"},
                 capabilities: {auth: {_meta: {gateway: true}}},
             }, options);
-            expect(initialized._meta?.[OUTPUTS_CAPABILITY]).toEqual({version: 1});
-            expect(initialized._meta?.[DELETE_RECEIPT_CAPABILITY]).toEqual({version: 1});
+            expect(initialized.capabilities?.session?.delete).toEqual({});
             await peer.request(acpV2.methods.agent.auth.login, {
                 methodId: "gateway",
                 _meta: {gateway: {baseUrl: mock.baseUrl, headers: {}}},
@@ -73,28 +70,18 @@ describeIntegration("integration: managed session outputs", () => {
             await peer.request(acpV2.methods.agent.session.prompt, {sessionId, prompt: [{type: "text", text}]}, options);
             await vi.waitFor(() => expect(settled.has(sessionId)).toBe(true), {timeout: 10_000});
             const link = {type: "resource_link", name: "photo.jpg", uri: pathToFileURL(join(outputs, sessionId, "photo.jpg")).href, size: bytes.length};
-            expect(references).toEqual([link]);
+            expect(references).toEqual([expect.objectContaining(link)]);
             references.length = 0;
             await peer.request(acpV2.methods.agent.session.resume, {sessionId, cwd: root, replayFrom: {type: "start"}}, options);
-            expect(references).toEqual([link]);
+            expect(references).toEqual([expect.objectContaining(link)]);
             const developer = developerText(findPromptRequest(mock.requests, text));
             expect(developer).toContain("KEEP_SITE_INSTRUCTIONS");
             expect(developer).toContain(`'${outputs}'"/$CODEX_THREAD_ID"`);
 
-            const listed = await peer.request<{outputs: SessionOutput[]}>(OUTPUTS_LIST, {sessionId}, options);
-            expect(listed.outputs).toHaveLength(1);
-            const outputId = listed.outputs[0]!.id;
-            const read = await peer.request<{dataBase64: string}>(OUTPUTS_READ, {sessionId, outputId, offset: 0, length: 8}, options);
-            expect(Buffer.from(read.dataBase64, "base64")).toEqual(bytes);
-            const remove = (id: string) => peer.request(acpV2.methods.agent.session.delete, {
-                sessionId: id,
-                _meta: {[DELETE_RECEIPT_CAPABILITY]: true},
-            }, options);
-            const response = (status: string) => ({_meta: {[DELETE_RECEIPT_CAPABILITY]: {status}}});
-            await expect(remove(randomUUID())).resolves.toEqual(response("not_found"));
-            await expect(remove(sessionId)).resolves.toEqual(response("deleted"));
-            await expect(remove(sessionId)).resolves.toEqual(response("deleted"));
-            expect(await peer.request(OUTPUTS_LIST, {sessionId}, options)).toEqual({outputs: []});
+            const remove = () => peer.request(acpV2.methods.agent.session.delete, {sessionId}, options);
+            await expect(remove()).resolves.toEqual({});
+            await expect(remove()).resolves.toEqual({});
+            await expect(readFile(join(outputs, sessionId, "photo.jpg"))).resolves.toEqual(bytes);
             await expect(peer.request(acpV2.methods.agent.session.resume, {sessionId, cwd: root}, options)).rejects.toThrow();
         } finally {
             const exit = once(child, "exit");

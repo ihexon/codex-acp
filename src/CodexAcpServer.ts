@@ -4,6 +4,7 @@ import {CodexEventHandler, type CompletedPlan, failureWasShownAsMessage, Session
 import {attachmentFileUri, desktopAttachmentHistory} from "./DesktopAttachmentHistory";
 import type {CloudTurnControl} from "./CodexCloudPrompt";
 import {callCodexCloudSettings, type CodexCloudSettingsRequest} from "./CodexCloudSettings";
+import {checkManagedModel, MANAGED_MODEL_CHECK} from "./ManagedModelCheck";
 import {ResponseError} from "vscode-jsonrpc/node";
 import {CodexApprovalHandler} from "./permissions/CodexApprovalHandler";
 import {isRecord} from "./permissions/json";
@@ -46,9 +47,7 @@ import {
     storedSessionError,
 } from "./CodexThreadErrors";
 import {requiresLogout} from "./CodexErrorExplanations";
-import {DELETE_RECEIPT_CAPABILITY, OUTPUTS_CAPABILITY, OUTPUTS_LIST, OUTPUTS_READ, outputSession, type SessionOutputs} from "./SessionOutputs";
 import {HISTORY_PAGE_SIZE, SESSION_HISTORY_CAPABILITY, type RecentHistory} from "./SessionHistoryPage";
-import {isMissingThreadError} from "./SessionIndexMutations";
 import {type CodexConnection} from "./CodexJsonRpcConnection";
 import {AppServerRecovery, recoveryLimitsFromEnv} from "./app-server-recovery/AppServerRecovery";
 import {
@@ -932,13 +931,21 @@ export class CodexAcpServer {
         if (router instanceof StandardSubagentEventRouter) router.observeWorkEnd(event);
     }
 
+    private async initializeAppServer(params: Pick<acp.InitializeRequest, "clientInfo" | "_meta">): Promise<Record<string, unknown>> {
+        const appServer = this.ensureAppServer();
+        if (appServer) await appServer;
+        await this.runWithProcessCheck(() => this.codexAcpClient.initialize(params));
+        const expected = process.env["CODEX_ACP_MANAGED_MODEL"];
+        if (expected === undefined || params._meta?.[MANAGED_MODEL_CHECK] !== true) return {};
+        const verification = await this.runWithProcessCheck(() => checkManagedModel(this.codexAcpClient.appServerClient, expected));
+        return {[MANAGED_MODEL_CHECK]: verification};
+    }
+
     async initialize(
         _params: acp.InitializeRequest,
     ): Promise<acp.InitializeResponse> {
         logger.log("Initialize request received");
-        const appServer = this.ensureAppServer();
-        if (appServer) await appServer;
-        await this.runWithProcessCheck(() => this.codexAcpClient.initialize(_params));
+        const modelCheck = await this.initializeAppServer(_params);
         this.clientInfo = _params.clientInfo ?? null;
         this.clientCapabilities = _params.clientCapabilities ?? null;
         this.initializeRequest = _params;
@@ -992,7 +999,7 @@ export class CodexAcpServer {
                 },
             },
             authMethods: getCodexAuthMethods(_params.clientCapabilities),
-            _meta: this.initializeExtensionsMeta(1),
+            _meta: {...this.initializeExtensionsMeta(1), ...modelCheck},
         };
     }
 
@@ -1002,9 +1009,10 @@ export class CodexAcpServer {
         logger.log("Initialize request received", {protocolVersion: params.protocolVersion});
         // Existing capability readers take the v1 shape; v2 fields they read keep their relative path.
         const clientCapabilities = toV1ClientCapabilitiesView(params.capabilities);
-        const appServer = this.ensureAppServer();
-        if (appServer) await appServer;
-        await this.runWithProcessCheck(() => this.codexAcpClient.initialize({clientInfo: params.info}));
+        const modelCheck = await this.initializeAppServer({
+            clientInfo: params.info,
+            ...(params._meta !== undefined && {_meta: params._meta}),
+        });
         this.clientInfo = params.info;
         this.clientCapabilities = clientCapabilities;
         this.initializeRequest = {clientInfo: params.info};
@@ -1050,7 +1058,7 @@ export class CodexAcpServer {
                 },
             },
             authMethods: getCodexAuthMethodsV2(clientCapabilities),
-            _meta: this.initializeExtensionsMeta(2),
+            _meta: {...this.initializeExtensionsMeta(2), ...modelCheck},
         };
     }
 
@@ -1088,10 +1096,7 @@ export class CodexAcpServer {
             steering: {
                 supported: true,
             },
-            ...(this.codexAcpClient.sessionOutputs ? {[OUTPUTS_CAPABILITY]: {version: 1}} : {}),
             ...(protocolVersion === 2 ? {[SESSION_HISTORY_CAPABILITY]: {version: 1}} : {}),
-            ...(protocolVersion === 2 && this.codexAcpClient.sessionOutputs && this.codexAcpClient.getHomePath()
-                ? {[DELETE_RECEIPT_CAPABILITY]: {version: 1}} : {}),
             [SESSION_READ_META_KEY]: sessionReadCapability(),
             ...(this.capabilities.airClient ? {
                 [JETBRAINS_META_KEY]: {
@@ -1136,18 +1141,6 @@ export class CodexAcpServer {
         } catch (error) {
             logger.error("Failed to publish session output links", error);
         }
-    }
-
-    listSessionOutputs(sessionId: string) {
-        const outputs = this.codexAcpClient.sessionOutputs;
-        if (!outputs) throw RequestError.methodNotFound(OUTPUTS_LIST);
-        return outputs.list(sessionId);
-    }
-
-    readSessionOutput(params: Parameters<SessionOutputs["read"]>[0]) {
-        const outputs = this.codexAcpClient.sessionOutputs;
-        if (!outputs) throw RequestError.methodNotFound(OUTPUTS_READ);
-        return outputs.read(params);
     }
 
     async listHooks(cwd: string): Promise<HooksListEntry> {
@@ -2757,35 +2750,18 @@ export class CodexAcpServer {
         if (appServer) await appServer;
         logger.log("Deleting session...", {sessionId: params.sessionId});
         const sessionId = params.sessionId;
-        const outputs = this.codexAcpClient.sessionOutputs;
-        const home = this.codexAcpClient.getHomePath();
-        const receipt = this.protocolVersion === 2 && outputs && home && params._meta?.[DELETE_RECEIPT_CAPABILITY] === true;
-        if (outputs && !outputSession.safeParse(params).success) {
-            throw RequestError.invalidParams(undefined, "Invalid session ID");
-        }
         const shouldCloseLocalSession = this.hasLocalSession(sessionId);
 
         this.beginSessionCloseFence(sessionId);
         try {
-            if (receipt && !await outputs.prepareDeletion(home, sessionId, () => this.runWithProcessCheck(async () => {
-                try {
-                    const {thread} = await this.codexAcpClient.appServerClient.threadRead({threadId: sessionId, includeTurns: false});
-                    return thread.id === sessionId;
-                } catch (error) {
-                    if (isMissingThreadError(error)) return false;
-                    throw error;
-                }
-            }))) return {_meta: {[DELETE_RECEIPT_CAPABILITY]: {status: "not_found"}}};
-
             if (shouldCloseLocalSession) {
                 await this.closeSession({sessionId});
             } else {
                 this.bumpSessionGeneration(sessionId);
             }
 
-            if (this.sessionIndex.enabled || outputs) {
-                await this.sessionIndex.deleteThread(sessionId, !!outputs || this.protocolVersion === 2 || shouldCloseLocalSession);
-                await outputs?.remove(sessionId);
+            if (this.sessionIndex.enabled || this.codexAcpClient.sessionOutputs) {
+                await this.sessionIndex.deleteThread(sessionId, this.protocolVersion === 2 || shouldCloseLocalSession || !!this.codexAcpClient.sessionOutputs);
             } else {
                 await this.runWithProcessCheck(() => this.codexAcpClient.deleteSession(sessionId));
             }
@@ -2794,7 +2770,7 @@ export class CodexAcpServer {
             this.endSessionCloseFence(sessionId);
         }
 
-        return receipt ? {_meta: {[DELETE_RECEIPT_CAPABILITY]: {status: "deleted"}}} : {};
+        return {};
     }
 
     private hasLocalSession(sessionId: string): boolean {

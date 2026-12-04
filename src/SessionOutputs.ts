@@ -1,33 +1,23 @@
 import {constants} from "node:fs";
 import {pathToFileURL} from "node:url";
 import type {ResourceLink} from "@agentclientprotocol/sdk/experimental/v2/unstable";
-import {mkdir, open, opendir, realpath, rm, type FileHandle} from "node:fs/promises";
-import {basename, isAbsolute, join, resolve, sep} from "node:path";
+import {open, opendir, realpath, type FileHandle} from "node:fs/promises";
+import {isAbsolute, join, resolve, sep} from "node:path";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import {z} from "zod";
 
-export const OUTPUTS_CAPABILITY = "com.oomol.leina/sessionOutputs";
-export const DELETE_RECEIPT_CAPABILITY = "com.oomol.leina/sessionDeletion";
-export const OUTPUTS_LIST = "_com.oomol.leina/outputs/list";
-export const OUTPUTS_READ = "_com.oomol.leina/outputs/read";
-const MAX_CHUNK = 1024 * 1024;
 const MAX_OUTPUT_ID_LENGTH = 1028;
 const MAX_LIST = 500;
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const session = z.string().uuid();
 
-export const outputSession = z.object({sessionId: z.string().uuid()});
-export const outputRead = outputSession.extend({
-    outputId: z.string().regex(/^acp_[A-Za-z0-9_-]+$/).max(MAX_OUTPUT_ID_LENGTH),
-    offset: z.number().int().nonnegative(),
-    length: z.number().int().min(1).max(MAX_CHUNK),
-    revision: z.string().max(160).optional(),
-});
-
-export interface SessionOutput {
+interface SessionOutput {
     id: string;
     name: string;
     ref: string;
     size: number;
     revision: string;
+    modified: number;
 }
 
 export class SessionOutputs {
@@ -51,12 +41,13 @@ export class SessionOutputs {
     }
 
     private directory(sessionId: string): string {
-        return join(this.root, outputSession.parse({sessionId}).sessionId);
+        return join(this.root, session.parse(sessionId));
     }
 
-    async list(sessionId: string): Promise<{outputs: SessionOutput[]}> {
+    private async list(sessionId: string): Promise<SessionOutput[]> {
         const directory = this.directory(sessionId);
         const outputs: SessionOutput[] = [];
+        const cutoff = Date.now() - RETENTION_MS;
         let remaining = 4096;
         const visit = async (parent: FileHandle, relative: string, depth: number) => {
             const logical = join(directory, relative);
@@ -77,10 +68,11 @@ export class SessionOutputs {
                         const handle = await openInside(child, expected, false);
                         try {
                             const stat = await handle.stat({bigint: true});
-                            if (stat.isFile() && stat.nlink === 1n) {
+                            const modified = Number(stat.mtimeMs);
+                            if (stat.isFile() && stat.nlink === 1n && modified > cutoff) {
                                 outputs.push({
                                     id: outputId(path), name: entry.name, ref: expected,
-                                    size: Number(stat.size), revision: fileRevision(stat),
+                                    size: Number(stat.size), revision: fileRevision(stat), modified,
                                 });
                             }
                         } finally { await handle.close(); }
@@ -97,11 +89,11 @@ export class SessionOutputs {
         } catch (error) {
             if (!unavailable(error)) throw error;
         }
-        return {outputs: outputs.sort((a, b) => a.ref.localeCompare(b.ref))};
+        return outputs.sort((a, b) => a.ref.localeCompare(b.ref));
     }
 
     async resourceLinks(sessionId: string): Promise<{id: string; revision: string; link: ResourceLink & {type: "resource_link"}}[]> {
-        const {outputs} = await this.list(sessionId);
+        const outputs = await this.list(sessionId);
         return outputs.map(file => ({
             id: file.id,
             revision: file.revision,
@@ -110,93 +102,9 @@ export class SessionOutputs {
                 uri: pathToFileURL(file.ref).href,
                 name: file.name,
                 size: file.size,
+                annotations: {lastModified: new Date(file.modified).toISOString()},
             },
         }));
-    }
-
-    async read(params: z.infer<typeof outputRead>) {
-        const directory = this.directory(params.sessionId);
-        const relative = Buffer.from(params.outputId.slice(4), "base64url").toString("utf8");
-        if (outputId(relative) !== params.outputId || !relative.split("/").every(segment => validSegment(segment) && !segment.startsWith("."))) {
-            throw RequestError.invalidParams(undefined, "Invalid session output ID");
-        }
-        const path = join(directory, relative);
-        try {
-            const handle = await openInside(path, path, false);
-            try {
-                const stat = await handle.stat({bigint: true});
-                if (!stat.isFile() || stat.nlink !== 1n) throw missing();
-                const revision = fileRevision(stat);
-                if (params.revision !== undefined && revision !== params.revision) throw changed();
-                const size = Number(stat.size);
-                if (params.offset > size) throw RequestError.invalidParams(undefined, "Offset is beyond the end of the session output");
-                const buffer = Buffer.allocUnsafe(Math.min(params.length, size - params.offset));
-                let done = 0;
-                while (done < buffer.length) {
-                    const {bytesRead} = await handle.read(buffer, done, buffer.length - done, params.offset + done);
-                    if (bytesRead === 0) throw changed();
-                    done += bytesRead;
-                }
-                if (fileRevision(await handle.stat({bigint: true})) !== revision) throw changed();
-                return {name: basename(path), size, revision, dataBase64: buffer.toString("base64")};
-            } finally { await handle.close(); }
-        } catch (error) {
-            if (unavailable(error)) throw missing();
-            throw error;
-        }
-    }
-
-    async remove(sessionId: string): Promise<void> {
-        const directory = this.directory(sessionId);
-        let root: FileHandle;
-        try {
-            root = await openInside(this.root, this.root, true);
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-            throw error;
-        }
-        try {
-            await rm(join(handlePath(root, this.root), basename(directory)), {recursive: true, force: true});
-        } finally { await root.close(); }
-    }
-
-    /** Remember that this store held the session before deleting either its thread or its outputs. */
-    async prepareDeletion(home: string, sessionId: string, exists: () => Promise<boolean>): Promise<boolean> {
-        const id = outputSession.parse({sessionId}).sessionId;
-        const homePath = await realpath(home);
-        const homeHandle = await openInside(homePath, homePath, true);
-        const name = ".leina-session-deletions";
-        const directory = join(homePath, name);
-        try {
-            const path = join(handlePath(homeHandle, homePath), name);
-            await mkdir(path, {mode: 0o700}).catch(error => {
-                if (error.code !== "EEXIST") throw error;
-            });
-            const receipts = await openInside(path, directory, true);
-            try {
-                const marker = join(handlePath(receipts, directory), id);
-                const read = () => openInside(marker, join(directory, id), false).catch(error => {
-                    if (error.code !== "ENOENT") throw error;
-                    return null;
-                });
-                let receipt = await read();
-                if (!receipt && await exists()) {
-                    await open(marker, "wx", 0o600).then(file => file.close()).catch(error => {
-                        if (error.code !== "EEXIST") throw error;
-                    });
-                }
-                // A concurrent delete may have recorded the receipt before its thread disappeared.
-                receipt ??= await read();
-                if (!receipt) return false;
-                try {
-                    if (!(await receipt.stat()).isFile()) throw new Error("Invalid session deletion receipt");
-                    await receipt.sync();
-                } finally { await receipt.close(); }
-                await receipts.sync();
-                await homeHandle.sync();
-                return true;
-            } finally { await receipts.close(); }
-        } finally { await homeHandle.close(); }
     }
 }
 
@@ -237,10 +145,6 @@ function unavailable(error: unknown): boolean {
 
 function missing(): RequestError {
     return new RequestError(-32002, "Session output not found");
-}
-
-function changed(): RequestError {
-    return new RequestError(-32010, "Session output changed during download");
 }
 
 function fileRevision(stat: {dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint}): string {
