@@ -2,162 +2,64 @@ name: Codex Update
 
 on:
   schedule:
-    - cron: "0 5 * * *"
+    - cron: '23 */4 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: read
-  packages: read
+permissions: {}
 
-env:
-  CODEX_PACKAGE: "@openai/codex"
-  CODEX_UPDATE_LABEL: "codex-update"
-  GITHUB_BOT_USERNAME: "github-actions[bot]"
+concurrency:
+  group: codex-update
+  cancel-in-progress: false
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    outputs:
-      should_update: ${{ steps.check.outputs.should_update }}
-      version: ${{ steps.check.outputs.version }}
-      branch: ${{ steps.check.outputs.branch }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Check if update is required
-        id: check
-        run: |
-          RAW=$(jq -r --arg pkg "$CODEX_PACKAGE" '.dependencies[$pkg]' package.json)
-          CURRENT="${RAW#[\^~]}"
-          LATEST=$(npm view "$CODEX_PACKAGE" version)
-
-          if [ "$CURRENT" = "$LATEST" ]; then
-            echo "Package is up to date ($CURRENT)"
-            exit 0
-          fi
-
-          BRANCH="codex-update/$LATEST"
-
-          if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" >/dev/null 2>&1; then
-            echo "Branch $BRANCH already exists"
-            exit 0
-          fi
-
-          echo "version=$LATEST" >> "$GITHUB_OUTPUT"
-          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-          echo "should_update=true" >> "$GITHUB_OUTPUT"
-
   update:
-    needs: check
-    if: needs.check.outputs.should_update == 'true'
+    if: github.repository == 'ihexon/codex-acp' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    env:
-      BRANCH: ${{ needs.check.outputs.branch }}
-      VERSION: ${{ needs.check.outputs.version }}
+    timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
-      - name: Generate GitHub token
-        uses: actions/create-github-app-token@v3
-        id: generate-token
-        with:
-          app-id: ${{ secrets.RELEASE_PLZ_APP_ID }}
-          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
-
       - uses: actions/checkout@v7
         with:
-          token: ${{ steps.generate-token.outputs.token }}
-
-      - name: Configure git user and prepare branch
-        run: |
-          git config user.name "$GITHUB_BOT_USERNAME"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH" --
-
-      - name: Install new version of package and commit
-        run: |
-          npm install "$CODEX_PACKAGE@$VERSION"
-          npm run generate-types
-          git add package.json package-lock.json src/app-server
-          git commit -m "fix: update codex to $VERSION"
-
-      - name: Finalize update with Codex
-        id: codex-finalize
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: ${{ env.VERSION }}
-          output-file: pr-body.md
-          prompt: >
-            Finalize the update using codex-update-compat skill.
-            Do not run git commands that write to the repository: the `.git` directory is read-only
-            and the workflow creates the commit for you.
-            If you changed tracked files, write the commit message to codex-commit-msg.txt in the
-            repository root.
-            The commit message should mention that types or/and tests after the update were fixed. 
-            Leave that file absent if you changed nothing.
-            When creating the final message do not mention:
-            * Validation run details.
-            * Commits.
-            * Hyperlinks.
-            Mention only previously failed tests with failure reasons, also what you changed and why.
-
-      - name: Commit Codex fixes
+          node-version: '24'
+      - name: Check latest stable version
+        id: version
         run: |
-          git add -u
-
-          if git diff --cached --quiet; then
-            echo "Codex changed no tracked files"
-          elif [ -s codex-commit-msg.txt ]; then
-            git commit -F codex-commit-msg.txt
-          else
-            git commit -m "fix: fix types and tests after codex update to $VERSION"
+          latest=$(npm view @openai/codex@latest version)
+          if [[ ! "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::Expected a stable Codex version from npm latest.'
+            exit 1
           fi
-
-          rm -f codex-commit-msg.txt
-
-      - name: Push branch updates
-        run: |
-          git push -- origin "$BRANCH"
-
-      - name: Create PR
+          current=$(node -p 'require("./package-lock.json").packages["node_modules/@openai/codex"].version')
+          if [[ "$latest" != "$current" ]]; then
+            echo "upgrade=$latest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Update Codex and regenerate protocol types
+        if: steps.version.outputs.upgrade != ''
         env:
-          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          CODEX_VERSION: ${{ steps.version.outputs.upgrade }}
         run: |
-          echo -e "[What's new](https://github.com/openai/codex/releases/tag/rust-v${VERSION})\n\n$(cat pr-body.md 2>/dev/null || true)" > pr-body.md
-
-          gh pr create \
-            --base main \
-            --title "fix: update codex to $VERSION" \
-            --body-file pr-body.md \
-            --label "$CODEX_UPDATE_LABEL"
-
-      - name: Close obsolete PRs
+          npm install --no-audit --no-fund --save-exact "@openai/codex@$CODEX_VERSION"
+          npm run generate-types
+      - name: Validate App Server compatibility
+        if: steps.version.outputs.upgrade != ''
+        run: |
+          npm run typecheck
+          npm test
+          npm run test:integration
+          npm run build
+      - name: Push validated update
+        if: steps.version.outputs.upgrade != ''
         env:
-          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          CODEX_VERSION: ${{ steps.version.outputs.upgrade }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-
-          git fetch origin main --no-tags
-
-          gh pr list \
-            --state open \
-            --label "$CODEX_UPDATE_LABEL" \
-            --json number,headRefName \
-            --jq '.[] | [.number, .headRefName] | @tsv' |
-          while IFS=$'\t' read -r pr_number head_ref; do
-            if [[ "$head_ref" == "$BRANCH" || "$head_ref" != codex-update/* ]]; then
-              continue
-            fi
-
-            git fetch origin "$head_ref" --no-tags
-
-            # If there are any non-bot commits, don't close the PR
-            if git log --format='%cn' "origin/main..origin/${head_ref}" | grep -Fvxq "$GITHUB_BOT_USERNAME"; then
-              continue
-            fi
-
-            gh pr close "$pr_number" \
-              --delete-branch \
-              --comment "Closing obsolete update PR"
-          done
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package.json package-lock.json src/app-server
+          git diff --cached --check
+          git commit -m "fix: update codex to $CODEX_VERSION"
+          git -c 'credential.helper=!gh auth git-credential' push origin HEAD:main

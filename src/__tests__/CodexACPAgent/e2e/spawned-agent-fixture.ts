@@ -81,8 +81,13 @@ export async function createSpawnedAgentFixture(
         extraEnv ?? {},
         configuredMcpServers,
     );
-    await initializeConnection(fixture.connection);
-    return fixture;
+    try {
+        await initializeConnection(fixture.connection);
+        return fixture;
+    } catch (error) {
+        await fixture.dispose().catch(() => {});
+        throw error;
+    }
 }
 
 class RuntimePaths {

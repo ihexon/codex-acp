@@ -105,6 +105,11 @@ npm run package:all
   `~/.codex` auth and config instead of the mock; it creates threads in `~/.codex/sessions`.
 - `npm run test:e2e`: real OpenAI model. Builds first and requires `RUN_E2E_TESTS=true` (set by the script)
   plus `OPENAI_API_KEY` or `CODEX_API_KEY` in the environment.
+- `npm run test:e2e:deepseek`: real DeepSeek Responses API using `deepseek-flash`. Set `DEEPSEEK_API_KEY`
+  in the environment, or configure it as an Actions secret and select `deepseek` in the E2E workflow.
+
+The Codex Update workflow checks the npm `latest` release every four hours. It pins the exact
+Codex version, regenerates App Server types, and updates this fork's `main` after compatibility checks pass.
 
 ### Session notices
 
