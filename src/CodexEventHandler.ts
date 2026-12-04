@@ -894,19 +894,19 @@ export class CodexEventHandler {
             streams.agentMessageCitations.set(event.itemId, citations);
         }
         const text = citations.push(event.delta, this.workingDirectory(event.threadId));
-        return this.createAgentMessageText(text, event.itemId, event.threadId);
+        return this.createAgentMessageText(text, event.itemId, event.threadId, event.turnId);
     }
 
     /**
      * Sends the text a file citation held back, once the message is complete. A message that
      * arrives whole, without deltas (an async question, for one), is sent in full.
      */
-    private flushAgentMessageText(item: ThreadItem & { type: "agentMessage" }, threadId: string): UpdateSessionEvent | null {
+    private flushAgentMessageText(item: ThreadItem & { type: "agentMessage" }, threadId: string, turnId: string): UpdateSessionEvent | null {
         const streams = this.streamsFor(threadId);
         const citations = streams.agentMessageCitations.get(item.id);
         streams.agentMessageCitations.delete(item.id);
         const text = citations ? citations.flush() : renderFileCitations(item.text, this.workingDirectory(threadId));
-        return this.createAgentMessageText(text, item.id, threadId);
+        return this.createAgentMessageText(text, item.id, threadId, turnId);
     }
 
     private workingDirectory(threadId: string): string {
@@ -914,11 +914,12 @@ export class CodexEventHandler {
             ? this.subagents.workingDirectory(threadId, this.sessionState.cwd) : this.sessionState.cwd;
     }
 
-    private createAgentMessageText(text: string, itemId: string, threadId: string): UpdateSessionEvent | null {
+    private createAgentMessageText(text: string, itemId: string, threadId: string, turnId: string): UpdateSessionEvent | null {
         if (text.length === 0) return null;
         const phase = this.streamsFor(threadId).agentMessagePhases.get(itemId) ?? null;
         const meta = createMessagePhaseMeta(phase, this.sessionState.clientCapabilities.airClient);
-        return createAgentTextMessageChunk(text, itemId, meta);
+        return createAgentTextMessageChunk(text, itemId, process.env["CODEX_ACP_CLOUD_SETTINGS"] === "1"
+            ? {...meta, "codexCloud/turnId": turnId} : meta);
     }
 
     private async createConfigWarningEvent(event: ConfigWarningNotification): Promise<UpdateSessionEvent> {
@@ -1105,7 +1106,7 @@ export class CodexEventHandler {
                 return this.renderer.render(this.subagents.legacyCollaborationCompleted(event.item));
             case "agentMessage":
                 this.rememberAgentMessagePhase(event.item, event.threadId);
-                return this.flushAgentMessageText(event.item, event.threadId);
+                return this.flushAgentMessageText(event.item, event.threadId, event.turnId);
             case "plan":
                 return await this.createCompletedPlanEvent(event.item);
             case "contextCompaction":

@@ -1,9 +1,7 @@
 name: Publish and Release
 
 on:
-  push:
-    branches:
-      - main
+  # This fork does not publish the upstream npm package on push.
   # Recovery path for a release whose tag exists but whose npm publish or
   # registry update did not land, and the manual path for a preview from an
   # arbitrary commit. See docs/RELEASES.md.

@@ -6,6 +6,7 @@ import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
 import {AIR_NATIVE_SUBAGENT_SESSIONS_KEY} from '../../AirExtension';
+import {SESSION_HISTORY_CAPABILITY, SESSION_HISTORY_PAGE} from '../../SessionHistoryPage';
 import type {Thread} from '../../app-server/v2';
 import {createCodexMockTestFixture, createTestModel} from '../acp-test-utils';
 import {createMockConnections} from './test-utils';
@@ -226,6 +227,8 @@ function codexResponse(
             return {config: {}, origins: {}, layers: []};
         case "thread/list":
             return {data: [createThread()], nextCursor: null};
+        case "thread/backgroundTerminals/list":
+            return {data: [], nextCursor: null};
         case "thread/goal/get":
             return {goal: null};
         default:
@@ -238,10 +241,13 @@ async function connectV2Client(options?: {
     replayTurns?: Thread["turns"];
     capabilities?: acpV2.ClientCapabilities;
     paginated?: boolean;
+    historyPage?: (params: {cursor?: string; limit?: number; sortDirection?: string}) => unknown;
 }) {
     const mocks = createMockConnections();
     mocks.mockCodexConnection.sendRequest.mockImplementation(async (method: string, params?: any) => (
-        codexResponse(method, params, options?.replayTurns, options?.paginated)
+        method === 'thread/items/list' && options?.historyPage
+            ? options.historyPage(params)
+            : codexResponse(method, params, options?.replayTurns, options?.paginated)
     ));
     const codexAcpClient = new CodexAcpClient(new CodexAppServerClient(mocks.mockCodexConnection as any));
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
@@ -268,6 +274,38 @@ async function connectV2Client(options?: {
     const codexMethods = () => mocks.mockCodexConnection.sendRequest.mock.calls.map((call: unknown[]) => call[0] as string);
     return {connection, updates, codexMethods};
 }
+
+it('replays one requested history page and reads older items without replaying live state', async () => {
+    const makeItem = (id: string) => ({
+        turnId: P_ID,
+        item: {type: 'agentMessage', id, text: id, phase: null},
+        startedAtMs: null,
+        completedAtMs: 1,
+    });
+    const historyPage = vi.fn((params: {cursor?: string}) => ({
+        data: [makeItem(params.cursor === 'last' ? 'newest' : 'older')],
+        nextCursor: params.cursor === 'last' ? 'previous-page' : null,
+        backwardsCursor: null,
+    }));
+    const {connection, updates} = await connectV2Client({paginated: true, historyPage});
+    try {
+        const result = await connection.agent.request(acpV2.methods.agent.session.resume, {
+            sessionId, cwd, replayFrom: {type: 'start'}, _meta: {[SESSION_HISTORY_CAPABILITY]: true},
+        });
+        expect(result._meta?.[SESSION_HISTORY_CAPABILITY]).toEqual({before: 'previous-page'});
+        expect(historyPage.mock.calls).toEqual([[expect.objectContaining({cursor: 'last', limit: 100, sortDirection: 'desc'})]]);
+        expect(updates.some(({update}) => acpV2.SessionUpdate.isAgentMessageChunk(update) && update.messageId === 'newest')).toBe(true);
+        const before = updates.length;
+        const older = await connection.agent.request<{updates: acpV2.SessionUpdate[]; before: string | null}>(
+            SESSION_HISTORY_PAGE, {sessionId, cursor: 'previous-page'},
+        );
+        expect(older.before).toBeNull();
+        expect(older.updates).toEqual([expect.objectContaining({sessionUpdate: 'agent_message_chunk', messageId: 'older'})]);
+        expect(updates.slice(before).some(({update}) => acpV2.SessionUpdate.isAgentMessageChunk(update))).toBe(false);
+    } finally {
+        connection.close();
+    }
+});
 
 function dump(value: unknown): string {
     return `${JSON.stringify(value, null, 2)}\n`;

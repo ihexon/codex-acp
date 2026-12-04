@@ -2,11 +2,11 @@ import type {AnyMessage, JsonRpcId, Stream} from "@agentclientprotocol/sdk/exper
 
 /** Observe completed response writes without changing SDK framing. */
 export class AcpResponseDelivery {
-    private readonly callbacks = new Map<JsonRpcId, (successful: boolean) => void>();
+    private readonly callbacks = new Map<JsonRpcId, {after: (successful: boolean) => void; before: (() => void) | undefined}>();
     private disposed = false;
 
-    afterWrite(requestId: JsonRpcId, callback: (successful: boolean) => void): void {
-        if (!this.disposed) this.callbacks.set(requestId, callback);
+    afterWrite(requestId: JsonRpcId, callback: (successful: boolean) => void, before?: () => void): void {
+        if (!this.disposed) this.callbacks.set(requestId, {after: callback, before});
     }
 
     observe(stream: Stream): Stream {
@@ -14,13 +14,14 @@ export class AcpResponseDelivery {
             readable: stream.readable,
             writable: new WritableStream<AnyMessage>({
                 write: async message => {
+                    const callback = "method" in message || message.id === null ? undefined : this.callbacks.get(message.id);
+                    callback?.before?.();
                     const writer = stream.writable.getWriter();
                     try { await writer.write(message); }
                     finally { writer.releaseLock(); }
                     if ("method" in message || message.id === null) return;
-                    const callback = this.callbacks.get(message.id);
                     this.callbacks.delete(message.id);
-                    callback?.("result" in message);
+                    callback?.after("result" in message);
                 },
                 close: async () => {
                     const writer = stream.writable.getWriter();

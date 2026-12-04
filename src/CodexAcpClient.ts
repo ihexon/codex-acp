@@ -1,3 +1,4 @@
+import {cloudInput, cloudOverrides} from "./CodexCloudPrompt";
 import {
     type ApiKeyAuthRequest,
     CODEX_API_KEY_ENV_VAR,
@@ -77,6 +78,7 @@ import {forkSession as runForkSession, type SessionForkDependencies} from "./Ses
 import type {SessionMetadata, SessionMetadataWithThread, SessionOptionMetadata} from "./SessionMetadata";
 import {StoredSessionSettings} from "./StoredSessionSettings";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
+import {SessionOutputs} from "./SessionOutputs";
 import {runAccountLogin} from "./CodexAccountLogin";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
 import {isKeyedPromptId} from "./AcpV2Prompt";
@@ -105,6 +107,7 @@ import {findSupportedEffort} from "./ModelConfigOption";
 import {type ProviderStartupConfig, configOverride, expandConfigTables, NO_PROVIDER_STARTUP_CONFIG, workspaceOptionReader} from "./CodexConfigOverride";
 import {recordOrNull} from "./permissions/json";
 import {disableUnsupportedSkills, withoutUnsupportedSkills} from "./UnsupportedSkills";
+import {HISTORY_PAGE_SIZE, type RecentHistory} from "./SessionHistoryPage";
 export type {SessionMetadata, SessionMetadataWithThread} from "./SessionMetadata";
 /** A null turn marks unavailable outcome metadata, not a failed turn. */
 export type RecordedSubagentEntry = {item: ThreadItem; completed: boolean; turnId?: string} | {turn: Turn | null};
@@ -189,6 +192,7 @@ export class CodexAcpClient {
     private skillExtraRoots: string[] = [];
     private configPath: string | null = null;
     private verifiedMcpBridge?: McpOverAcpToHttp;
+    readonly sessionOutputs = SessionOutputs.fromEnvironment();
 
     constructor(
         codexClient: CodexAppServerClient,
@@ -718,6 +722,7 @@ export class CodexAcpClient {
         live?: LiveSessionOptions,
     ): Promise<SessionMetadata> {
         const instructions = await this.resolveSessionInstructions(request, previousInstructions);
+        const developerInstructions = await this.withOutputInstructions(request.cwd, instructions?.text !== undefined ? instructions.developerInstructions : undefined);
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
         await this.refreshSkills(request.cwd, additionalDirectories);
 
@@ -729,7 +734,7 @@ export class CodexAcpClient {
             cwd: request.cwd,
             modelProvider: await this.getResumeModelProvider(),
             threadId: request.sessionId,
-            ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
+            ...(developerInstructions !== undefined ? {developerInstructions} : {}),
         }, request, previousInstructions);
         onSubscribed?.();
         const codexModels = await this.fetchAvailableModels();
@@ -785,8 +790,10 @@ export class CodexAcpClient {
         onSubscribed?: () => void,
         previousInstructions?: SessionInstructions,
         live?: LiveSessionOptions,
+        recent?: RecentHistory,
     ): Promise<SessionMetadataWithThread> {
         const instructions = await this.resolveSessionInstructions(request, previousInstructions);
+        const developerInstructions = await this.withOutputInstructions(request.cwd, instructions?.text !== undefined ? instructions.developerInstructions : undefined);
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
         await this.refreshSkills(request.cwd, additionalDirectories);
 
@@ -798,14 +805,27 @@ export class CodexAcpClient {
             cwd: request.cwd,
             modelProvider: await this.getResumeModelProvider(),
             threadId: request.sessionId,
-            ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
+            ...(developerInstructions !== undefined ? {developerInstructions} : {}),
         }, request, previousInstructions);
         onSubscribed?.();
         // Resume cursors bound durable history; later turns arrive through live events.
         // A null paginated cursor means there was no durable history at resume time.
         let thread: Thread = {...response.thread, turns: []};
         let history: AsyncIterable<ThreadItemEntry[]> = noItems();
-        if (response.rollout && response.thread.historyMode === "paginated") {
+        if (recent && (!response.rollout || response.thread.historyMode === "paginated")) {
+            const anchor = response.rollout?.itemsBackwardsCursor;
+            recent.before = null;
+            if (anchor != null) {
+                const client = this.codexClient;
+                history = (async function* () {
+                    const page = await client.threadItemsList({
+                        threadId: thread.id, cursor: anchor, limit: HISTORY_PAGE_SIZE, sortDirection: "desc",
+                    });
+                    recent.before = page.nextCursor;
+                    yield page.data.reverse();
+                })();
+            }
+        } else if (response.rollout && response.thread.historyMode === "paginated") {
             if (response.rollout.itemsBackwardsCursor !== null) {
                 history = this.codexClient.threadItemEntryPages(
                     response.thread.id,
@@ -1020,12 +1040,20 @@ export class CodexAcpClient {
     async newSession(request: WithAcpMcpServers<acp.NewSessionRequest>): Promise<SessionMetadata> {
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
-        const developerInstructions = instructions?.developerInstructions;
+        const developerInstructions = await this.withOutputInstructions(request.cwd, instructions?.developerInstructions);
         await this.refreshSkills(request.cwd, additionalDirectories);
 
         const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} =
             await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
+        const webChat = request._meta?.["codexCloud/webChat"] === true
+            && process.env["CODEX_ACP_CLOUD_SETTINGS"] === "1";
+        const model = request._meta?.["codexCloud/model"];
         const response = await this.codexClient.threadStart({
+            ...(webChat ? {
+                threadSource: "codex_web_chat",
+                historyMode: "paginated",
+                ...(typeof model === "string" && {model}),
+            } : {}),
             config,
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
@@ -1053,6 +1081,15 @@ export class CodexAcpClient {
             activePermissionProfileId: response.activePermissionProfile?.id ?? null,
             ...permissionProfileMetadata,
         };
+    }
+
+    private async withOutputInstructions(cwd: string, instructions: string | undefined): Promise<string | undefined> {
+        if (!this.sessionOutputs) return instructions;
+        const baseline = instructions ?? this.config["developer_instructions"]
+            ?? (await this.codexClient.configRead({cwd, includeLayers: false}))?.config?.developer_instructions;
+        return typeof baseline === "string" && baseline.length
+            ? baseline + "\n\n" + this.sessionOutputs.instructions
+            : this.sessionOutputs.instructions;
     }
 
     private async resolveSessionInstructions(
@@ -1609,6 +1646,7 @@ export class CodexAcpClient {
             effort: effort,
             model: modelId.model,
             serviceTier: serviceTier,
+            ...cloudOverrides(request._meta),
             ...(clientUserMessageId !== undefined ? {clientUserMessageId} : {}),
         }, onTurnStarted, shouldCancel, stopSignal);
     }
@@ -1833,6 +1871,8 @@ export type SessionConfig = {
 
 function buildPromptItems(prompt: acp.ContentBlock[]): UserInput[] {
     return prompt.map((block): UserInput | null => {
+        const native = cloudInput(block._meta);
+        if (native) return native;
         switch (block.type) {
             case "text":
                 return {type: "text", text: block.text, text_elements: []};

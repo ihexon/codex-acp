@@ -6,12 +6,18 @@ Set `CODEX_PATH` to run a different Codex binary; versions other than the one sp
 - `CODEX_API_KEY` - API key used when the API-key auth method is selected. Takes precedence over `OPENAI_API_KEY`.
 - `OPENAI_API_KEY` - fallback API key used when the API-key auth method is selected.
 - `CODEX_PATH` - run a specific Codex executable instead of the bundled package dependency.
+- `CODEX_ACP_SESSION_OUTPUTS_DIR` - enable [session outputs](docs/session-outputs.md) under an absolute POSIX directory.
 - `CODEX_CONFIG` - JSON object merged into the Codex session config. `hooks` move to App Server startup (`-c hooks=...`) for AIR review; Codex rejects malformed hooks at startup and `initialize` reports its error.
 - `MODEL_PROVIDER` - model provider to pass to Codex for new sessions.
 - `DEFAULT_AUTH_REQUEST` - ACP auth request JSON used when Codex requires authentication.
 - `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, `agent-full-access`, or `permission-profile:<profile-id>`. See [permission profile selection](docs/permission-profiles.md).
 - `NO_BROWSER` - hide browser-based ChatGPT auth when set.
 - `APP_SERVER_LOGS` - directory for adapter logs.
+- `CODEX_ACP_CLOUD_SETTINGS=1` enables the private [Codex Cloud settings extension](docs/codex-cloud-settings.md).
+- `CODEX_APP_SERVER_PATH` points to the standalone `codex-app-server` binary shipped in a Bot image. Leave `CODEX_PATH` unset when using it.
+- `CODEX_APP_SERVER_SOCKET` places the standalone App Server on a private Unix socket. ACP uses that socket and the local Bot runtime may use it for native file and desktop operations.
+- `CODEX_APP_SERVER_ARGS` is an optional JSON array of additional arguments for the standalone server.
+- `CODEX_APP_SERVER_PID_FILE` records the managed server's PID and exits the adapter when that server exits so the Bot Host owns restart and instance registration.
 - `CODEX_ACP_APP_SERVER_CRASH_LIMIT` - how many crashes of the Codex app-server in the crash window stop its automatic restart (default `5`).
 - `CODEX_ACP_APP_SERVER_CRASH_WINDOW_MS` - the crash window in milliseconds (default `300000`, 5 minutes).
 - `CODEX_ACP_PROMPT_SUGGESTIONS` - set to `false` to turn off the predicted follow-up prompt for AIR. It costs one extra model call per turn on the session's model, mostly from cached context.
@@ -163,6 +169,8 @@ The adapter restarts the Codex app-server when it dies (for example, killed for 
   one session that is too large for the memory cannot take the other sessions down with it.
 
 ### ACP v2 support
+
+The local adapter also exposes [bounded session history](docs/session-history-page.md).
 
 The adapter serves ACP v1 and [ACP v2 Preview](https://agentclientprotocol.com/protocol/v2/overview)
 from the same process. The TypeScript SDK router selects a version on the first `initialize`.

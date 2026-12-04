@@ -44,6 +44,8 @@ import type {
     ReviewStartParams,
     ReviewStartResponse,
     SkillsExtraRootsSetParams,
+    SkillsConfigWriteParams,
+    SkillsConfigWriteResponse,
     SkillsListParams,
     SkillsListResponse,
     ThreadGoal,
@@ -1057,6 +1059,10 @@ export class CodexAppServerClient {
 
     async listSkills(params: SkillsListParams): Promise<SkillsListResponse> {
         return await this.sendRequest({ method: "skills/list", params });
+    }
+
+    async skillsConfigWrite(params: SkillsConfigWriteParams): Promise<SkillsConfigWriteResponse> {
+        return await this.sendRequest({method: "skills/config/write", params});
     }
 
     /**

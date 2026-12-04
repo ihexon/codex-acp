@@ -1,3 +1,4 @@
+import {cloudMessageId} from "./CodexCloudPrompt";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import type * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type {ServerNotification} from "./app-server";
@@ -11,11 +12,12 @@ const KEYED_PROMPT_ID_PREFIX = "acp-prompt-v1:";
 
 /** Codex stores this ID alongside the user message. Neither replay nor logs need the raw key. */
 export function keyedPromptId(sessionId: string, key: acpV2.IdempotencyKey): string {
+    if (cloudMessageId(key)) return key;
     return KEYED_PROMPT_ID_PREFIX + createHash("sha256").update(JSON.stringify([sessionId, key])).digest("hex");
 }
 
 export function isKeyedPromptId(id: string): boolean {
-    return id.startsWith(KEYED_PROMPT_ID_PREFIX);
+    return id.startsWith(KEYED_PROMPT_ID_PREFIX) || cloudMessageId(id);
 }
 
 /** Lives for one active session, including re-resumes on the same connection. */

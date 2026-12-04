@@ -72,6 +72,9 @@
     "steering": {
       "supported": true
     },
+    "com.oomol.leina/sessionHistory": {
+      "version": 1
+    },
     "sessionRead": {
       "supported": true
     },

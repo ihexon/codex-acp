@@ -5,12 +5,16 @@ import {z} from "zod";
 import {isRecord} from "./permissions/json";
 import {validateInitialConfigOptions} from "./SessionConfigOptions";
 import type {CodexAcpServer} from "./CodexAcpServer";
+import {cloudTurnControl} from "./CodexCloudPrompt";
+import {CODEX_CLOUD_SETTINGS_METHOD, codexCloudSettingsParams} from "./CodexCloudSettings";
 import {type AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
 import {normalizeMcpServer, type McpOverAcpToHttp} from "./McpServerConfig";
 import packageJson from "../package.json";
 import {AcpResponseDelivery} from "./AcpResponseDelivery";
 import {isAbsoluteProtocolPath} from "./PathUtils";
 import {storedSessionError} from "./CodexThreadErrors";
+import {OUTPUTS_LIST, OUTPUTS_READ, outputRead, outputSession} from "./SessionOutputs";
+import {SESSION_HISTORY_PAGE, historyPageParams} from "./SessionHistoryPage";
 import {
     GOAL_CONTROL_METHOD, LEGACY_SET_SESSION_MODEL_METHOD, PROVIDERS_MODELS_METHOD,
     SESSION_STEERING_METHOD,
@@ -88,11 +92,12 @@ type CreateAgent = (connection: AcpClientConnection | AcpV2Connection, toHttp: M
  */
 export function createAcpAgentRouter(
     createAgent: CreateAgent,
+    {codexCloudSettings = false}: {codexCloudSettings?: boolean} = {},
 ): Pick<acpV2.AgentProtocolRouter, "connect"> {
     return {
         connect(stream, options) {
             const responses = new AcpResponseDelivery();
-            const connection = createRouter(createAgent, responses).connect(responses.observe(stream), options);
+            const connection = createRouter(createAgent, responses, codexCloudSettings).connect(responses.observe(stream), options);
             void connection.closed.then(() => responses.dispose());
             return connection;
         },
@@ -102,6 +107,7 @@ export function createAcpAgentRouter(
 function createRouter(
     createAgent: CreateAgent,
     responses: AcpResponseDelivery,
+    codexCloudSettings: boolean,
 ): acpV2.AgentProtocolRouter {
     let codexAcpServer: CodexAcpServer | null = null;
     const mcp = new acp.McpOverAcpCaller();
@@ -190,8 +196,10 @@ function createRouter(
     ): Promise<T> => {
         const agent = getAgent();
         const result = await operation();
-        const publish = agent.captureSessionCreationPublication(result.sessionId);
-        responses.afterWrite(requestId, successful => { if (successful) publish(); });
+        let publish: (() => void) | undefined;
+        responses.afterWrite(requestId, successful => { if (successful) publish?.(); }, () => {
+            publish = agent.captureSessionCreationPublication(result.sessionId);
+        });
         return result;
     };
     const attachAgent = (agent: CodexAcpServer, signal: AbortSignal) => {
@@ -245,6 +253,8 @@ function createRouter(
         .onRequest(SESSION_STEERING_METHOD, sessionSteerParamsParser, (ctx) => getAgent(ctx.params).extMethod(SESSION_STEERING_METHOD, ctx.params))
         .onRequest(SESSION_READ_METHOD, sessionReadParamsParser, (ctx) => getAgentForPaths({sessionId: ctx.params.sessionId, cwd: ctx.params.cwd ?? null}).readSession(ctx.params, ctx.signal))
         .onRequest(ASYNC_TASK_STOP_METHOD, asyncTaskStopParamsParser, (ctx) => getAgent(ctx.params).extMethod(ASYNC_TASK_STOP_METHOD, ctx.params))
+        .onRequest(OUTPUTS_LIST, outputSession, ({params}) => getAgent(params).listSessionOutputs(params.sessionId))
+        .onRequest(OUTPUTS_READ, outputRead, ({params}) => getAgent(params).readSessionOutput(params))
         .onRequest(SESSION_REWIND_METHOD, sessionRewindParamsParser, (ctx) => getAgent(ctx.params).extMethod(SESSION_REWIND_METHOD, ctx.params))
         .onRequest(CODEX_HOOKS_LIST_METHOD, hooksListParamsParser, (ctx) => getAgent().listHooks(ctx.params.cwd))
         .onRequest(CODEX_HOOKS_TRUST_METHOD, hooksTrustParamsParser, (ctx) => getAgent().trustHooks(ctx.params.cwd, ctx.params.hooks))
@@ -284,6 +294,8 @@ function createRouter(
         .onRequest(acpV2.methods.agent.session.delete, (ctx) => getAgent(ctx.params).deleteSession(ctx.params))
         .onRequest(acpV2.methods.agent.session.resume, withSupportedMcpServers(ctx =>
             setup(ctx.params, ctx.requestId, () => forStoredSessionV2(ctx.params, agent => agent.resumeSessionV2(ctx.params, ctx.signal)), ctx.signal)))
+        .onRequest(SESSION_HISTORY_PAGE, historyPageParams, ({params}) =>
+            getAgent(params).readOlderHistory(params.sessionId, params.cursor))
         .onRequest(acpV2.methods.agent.session.fork, withSupportedMcpServers(ctx =>
             createdSetup(ctx.requestId, () => forStoredSessionV2(ctx.params, agent => agent.forkSessionV2(ctx.params)))))
         .onRequest(acpV2.methods.agent.session.close, (ctx) => getAgent(ctx.params).closeSession(ctx.params))
@@ -305,12 +317,20 @@ function createRouter(
         .onRequest(SESSION_READ_METHOD, sessionReadParamsParser, (ctx) => getAgentForPaths({sessionId: ctx.params.sessionId, cwd: ctx.params.cwd ?? null}).readSession(ctx.params, ctx.signal))
         .onRequest(GOAL_CONTROL_METHOD, goalControlParamsParser, (ctx) => getAgent(ctx.params).extMethod(GOAL_CONTROL_METHOD, ctx.params))
         .onRequest(ASYNC_TASK_STOP_METHOD, asyncTaskStopParamsParser, (ctx) => getAgent(ctx.params).extMethod(ASYNC_TASK_STOP_METHOD, ctx.params))
+        .onRequest(OUTPUTS_LIST, outputSession, ({params}) => getAgent(params).listSessionOutputs(params.sessionId))
+        .onRequest(OUTPUTS_READ, outputRead, ({params}) => getAgent(params).readSessionOutput(params))
         .onRequest(SESSION_RENAME_METHOD, sessionRenameParamsParser, (ctx) => getAgent(ctx.params).sessionIndex.rename(ctx.params))
         .onRequest(SESSION_BATCH_GET_METHOD, sessionBatchGetParamsParser, (ctx) => getAgent().sessionIndex.batchGet(ctx.params))
         .onRequest(SESSION_ARCHIVE_METHOD, sessionArchiveParamsParser, (ctx) => getAgent(ctx.params).sessionIndex.setArchived(ctx.params, true))
         .onRequest(SESSION_UNARCHIVE_METHOD, sessionArchiveParamsParser, (ctx) => getAgent(ctx.params).sessionIndex.setArchived(ctx.params, false))
         .onRequest(SESSION_LIST_SUBSCRIBE_METHOD, sessionListSubscriptionParamsParser, (ctx) => getAgent().sessionIndex.subscribeList(ctx.params))
         .onRequest(SESSION_LIST_UNSUBSCRIBE_METHOD, sessionListSubscriptionParamsParser, (ctx) => getAgent().sessionIndex.unsubscribeList(ctx.params));
+
+    if (codexCloudSettings) {
+        v2Agent.onRequest("_codexCloud/turnControl", cloudTurnControl, (ctx) => getAgent(ctx.params).controlCloudTurn(ctx.params));
+        v2Agent.onRequest(CODEX_CLOUD_SETTINGS_METHOD, codexCloudSettingsParams, (ctx) => getAgent().codexCloudSettings(ctx.params));
+        return acpV2.agentProtocolRouter().withV2(v2Agent);
+    }
 
     const v1Connector: acp.AgentConnector = v1Agent;
     return acpV2.agentProtocolRouter().withV1({

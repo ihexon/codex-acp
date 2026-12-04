@@ -7,6 +7,7 @@ import crossSpawn from "cross-spawn";
 
 import {createJSONRPCReader, createJSONRPCWriter} from "./StdUtils";
 import {logger} from "./Logger";
+import {connectCodexUnix} from "./CodexUnixConnection";
 
 const require = createRequire(import.meta.url);
 
@@ -40,7 +41,28 @@ export function startCodexConnection(
     const spawnEnv = env ?? process.env;
 
     let codex: ChildProcessWithoutNullStreams;
-    if (codexPath) {
+    const appServerPath = spawnEnv["CODEX_APP_SERVER_PATH"];
+    const socket = spawnEnv["CODEX_APP_SERVER_SOCKET"];
+    if (socket && (!appServerPath || !socket.startsWith("/") || socket.includes(":"))) {
+        throw new Error("CODEX_APP_SERVER_SOCKET requires an absolute Unix path and CODEX_APP_SERVER_PATH");
+    }
+    if (appServerPath) {
+        if (codexPath || appServerStartupArgs[0] !== "app-server") {
+            throw new Error("CODEX_APP_SERVER_PATH requires App Server arguments and cannot be combined with CODEX_PATH");
+        }
+        const args = appServerStartupArgs.slice(1);
+        const extra = spawnEnv["CODEX_APP_SERVER_ARGS"];
+        if (extra) {
+            const values: unknown = JSON.parse(extra);
+            if (!Array.isArray(values) || !values.every(value =>
+                typeof value === "string" && value !== "--listen" && !value.startsWith("--listen=") && value !== "--stdio")) {
+                throw new Error("CODEX_APP_SERVER_ARGS must contain only App Server configuration arguments");
+            }
+            args.push(...values);
+        }
+        if (socket) args.push("--listen", `unix://${socket}`);
+        codex = spawn(appServerPath, args, {env: spawnEnv});
+    } else if (codexPath) {
         // cross-spawn runs `.cmd` shims through cmd.exe with correct escaping for the TOML hook override.
         codex = process.platform === "win32"
             ? crossSpawn(codexPath, appServerStartupArgs, {env: spawnEnv}) as ChildProcessWithoutNullStreams
@@ -55,8 +77,10 @@ export function startCodexConnection(
     codex.stdin.on("error", (error) => logger.log(`[STDIN ERROR] ${error.message}`));
     codex.stdout.on("error", (error) => logger.log(`[STDOUT ERROR] ${error.message}`));
 
-    const reader = createJSONRPCReader(codex.stdout);
-    const writer = createJSONRPCWriter(codex.stdin);
+    const unix = socket ? connectCodexUnix(socket, codex) : undefined;
+    const source = unix?.incoming ?? codex.stdout;
+    const reader = unix?.reader ?? createJSONRPCReader(source);
+    const writer = unix?.writer ?? createJSONRPCWriter(codex.stdin);
 
     let connection = rpc.createMessageConnection(reader, writer);
 
@@ -67,7 +91,7 @@ export function startCodexConnection(
     const drained = new Promise<void>(resolve => {
         connection.onNotification(DRAINED_MARKER_METHOD, () => resolve());
     });
-    codex.stdout.on("end", () => reader.deliver?.({jsonrpc: "2.0", method: DRAINED_MARKER_METHOD} as Message));
+    source.on("end", () => reader.deliver?.({jsonrpc: "2.0", method: DRAINED_MARKER_METHOD} as Message));
 
     if (options.disposeOnExit ?? true) {
         // Terminate all current activities on process termination

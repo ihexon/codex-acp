@@ -2,6 +2,9 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import {RequestError, type SessionId, type SessionModeState} from "@agentclientprotocol/sdk/unstable";
 import {CodexEventHandler, type CompletedPlan, failureWasShownAsMessage, SessionFailureIds} from "./CodexEventHandler";
 import {attachmentFileUri, desktopAttachmentHistory} from "./DesktopAttachmentHistory";
+import type {CloudTurnControl} from "./CodexCloudPrompt";
+import {callCodexCloudSettings, type CodexCloudSettingsRequest} from "./CodexCloudSettings";
+import {ResponseError} from "vscode-jsonrpc/node";
 import {CodexApprovalHandler} from "./permissions/CodexApprovalHandler";
 import {isRecord} from "./permissions/json";
 import {validateInitialConfigOptions} from "./SessionConfigOptions";
@@ -43,6 +46,9 @@ import {
     storedSessionError,
 } from "./CodexThreadErrors";
 import {requiresLogout} from "./CodexErrorExplanations";
+import {DELETE_RECEIPT_CAPABILITY, OUTPUTS_CAPABILITY, OUTPUTS_LIST, OUTPUTS_READ, outputSession, type SessionOutputs} from "./SessionOutputs";
+import {HISTORY_PAGE_SIZE, SESSION_HISTORY_CAPABILITY, type RecentHistory} from "./SessionHistoryPage";
+import {isMissingThreadError} from "./SessionIndexMutations";
 import {type CodexConnection} from "./CodexJsonRpcConnection";
 import {AppServerRecovery, recoveryLimitsFromEnv} from "./app-server-recovery/AppServerRecovery";
 import {
@@ -67,7 +73,7 @@ import type {McpHttpRequestAttribution} from "@agentclientprotocol/sdk/experimen
 import {toV1ClientCapabilitiesView} from "./AcpV2ClientCapabilities";
 import {toV1InitialConfigOptions, toV1SetSessionConfigOptionRequest, toV2ConfigOptions} from "./AcpV2ConfigOptions";
 import type {ReplayedEntities} from "./AcpV2Replay";
-import {toV2AvailableCommands} from "./AcpV2SessionUpdate";
+import {toV2AvailableCommands, toV2SessionUpdates} from "./AcpV2SessionUpdate";
 import {changesSystemPrompt, clientSystemPromptText, toV1SystemPrompt, type SessionInstructions} from "./ClientSystemPrompt";
 import {
     AcpV2PromptKeys,
@@ -591,6 +597,7 @@ export class CodexAcpServer {
     private authStatusVersion = 0;
 
     private readonly sessions: Map<string, SessionState>;
+    private readonly publishedOutputLinks = new WeakMap<SessionState, Map<string, string>>();
     private readonly subagentAssociations = new SubagentAssociations();
     private readonly subagentInteractionHandlers = new WeakMap<StandardSubagentEventRouter, SubagentInteractionHandlers>();
     private readonly mcpSessionStartup: McpSessionStartup;
@@ -869,10 +876,12 @@ export class CodexAcpServer {
 
     captureSessionCreationPublication(sessionId: string): () => void {
         const release = this.clientDelivery.captureSessionSetupRelease(sessionId);
+        const v2 = AcpV2Connection.of(this.connection);
+        // Updates queued while the setup reply is being written arrive after that
+        // reply. Only state that already existed before the write needs a snapshot.
+        const needsSnapshot = v2 && (!v2.isForegroundIdle(sessionId) || v2.hasBackgroundWork(sessionId));
         return () => {
-            // A client may drop every update for an unknown session before the response.
-            const v2 = AcpV2Connection.of(this.connection);
-            void v2?.snapshotForegroundState(sessionId, true).catch(error => {
+            if (needsSnapshot) void v2.snapshotForegroundState(sessionId, true).catch(error => {
                 logger.error(`Failed to send initial foreground state for session ${sessionId}`, error);
             });
             release();
@@ -1079,6 +1088,10 @@ export class CodexAcpServer {
             steering: {
                 supported: true,
             },
+            ...(this.codexAcpClient.sessionOutputs ? {[OUTPUTS_CAPABILITY]: {version: 1}} : {}),
+            ...(protocolVersion === 2 ? {[SESSION_HISTORY_CAPABILITY]: {version: 1}} : {}),
+            ...(protocolVersion === 2 && this.codexAcpClient.sessionOutputs && this.codexAcpClient.getHomePath()
+                ? {[DELETE_RECEIPT_CAPABILITY]: {version: 1}} : {}),
             [SESSION_READ_META_KEY]: sessionReadCapability(),
             ...(this.capabilities.airClient ? {
                 [JETBRAINS_META_KEY]: {
@@ -1094,6 +1107,47 @@ export class CodexAcpServer {
                 },
             } : {}),
         };
+    }
+
+    private async publishSessionOutputLinks(sessionId: string, v2: AcpV2Connection): Promise<void> {
+        const outputs = this.codexAcpClient.sessionOutputs;
+        const state = this.sessions.get(sessionId);
+        if (!outputs || !state) return;
+        try {
+            const links = await outputs.resourceLinks(sessionId);
+            if (this.sessions.get(sessionId) !== state || this.sessionIsClosing(sessionId)) return;
+            const published = this.publishedOutputLinks.get(state) ?? new Map<string, string>();
+            this.publishedOutputLinks.set(state, published);
+            const current = new Set(links.map(entry => entry.id));
+            const send = (id: string, content: acpV2.ContentBlock[]) => v2.replay.notify({
+                sessionId,
+                update: {sessionUpdate: "agent_message", messageId: `${sessionId}:output:${id}`, content},
+            });
+            for (const {id, revision, link} of links) {
+                if (published.get(id) === revision) continue;
+                await send(id, [link]);
+                published.set(id, revision);
+            }
+            for (const id of published.keys()) {
+                if (current.has(id)) continue;
+                await send(id, []);
+                published.delete(id);
+            }
+        } catch (error) {
+            logger.error("Failed to publish session output links", error);
+        }
+    }
+
+    listSessionOutputs(sessionId: string) {
+        const outputs = this.codexAcpClient.sessionOutputs;
+        if (!outputs) throw RequestError.methodNotFound(OUTPUTS_LIST);
+        return outputs.list(sessionId);
+    }
+
+    readSessionOutput(params: Parameters<SessionOutputs["read"]>[0]) {
+        const outputs = this.codexAcpClient.sessionOutputs;
+        if (!outputs) throw RequestError.methodNotFound(OUTPUTS_READ);
+        return outputs.read(params);
     }
 
     async listHooks(cwd: string): Promise<HooksListEntry> {
@@ -1973,6 +2027,10 @@ export class CodexAcpServer {
             return;
         }
         try {
+            const v2 = AcpV2Connection.of(this.connection);
+            if (v2 && this.codexAcpClient.sessionOutputs && state.state === "idle" && state.stopReason === "end_turn") {
+                await this.publishSessionOutputLinks(sessionId, v2);
+            }
             await session.updateState(state);
         } catch (error) {
             logger.error(`Failed to send the '${state.state}' state for session ${sessionId}`, error);
@@ -2278,17 +2336,19 @@ export class CodexAcpServer {
      */
     private async loadSessionAndReplayHistory(
         params: WithAcpMcpServers<acp.LoadSessionRequest>,
+        recent?: RecentHistory,
     ): Promise<{
         sessionId: SessionId;
         modelState: LegacySessionModelState;
         modeState: SessionModeState;
     }> {
         return this.trackExistingSessionOpen(params.sessionId, () =>
-            this.withSystemPromptUpdate(params, () => this.loadSessionAndReplayHistoryOnce(params)));
+            this.withSystemPromptUpdate(params, () => this.loadSessionAndReplayHistoryOnce(params, recent)));
     }
 
     private async loadSessionAndReplayHistoryOnce(
         params: WithAcpMcpServers<acp.LoadSessionRequest>,
+        recent?: RecentHistory,
     ): Promise<{sessionId: SessionId; modelState: LegacySessionModelState; modeState: SessionModeState}> {
         // Captured before the load installs a fresh SessionState: a title
         // generation started by an earlier turn on this session belongs to the
@@ -2302,12 +2362,12 @@ export class CodexAcpServer {
             history,
             sessionState,
             settleTrackerReady,
-        } = await this.getOrCreateSessionWithHistory(params);
+        } = await this.getOrCreateSessionWithHistory(params, recent);
 
         try {
             try {
                 const readHistory = async () => {
-                    await this.streamThreadHistory(sessionId, thread, history);
+                    await this.streamThreadHistory(sessionId, thread, history, sessionState, undefined, recent?.before !== undefined);
                     if (sessionState.subagents instanceof StandardSubagentEventRouter) {
                         await sessionState.subagents.announceLiveChildrenForReplay();
                     }
@@ -2375,6 +2435,9 @@ export class CodexAcpServer {
             throw RequestError.invalidParams(undefined, `Unsupported replayFrom type: ${replayFrom.type}`);
         }
         const {sessionId} = params;
+        const recent: RecentHistory | undefined =
+            replayFrom?.type === "start" && params._meta?.[SESSION_HISTORY_CAPABILITY] === true
+                ? {} : undefined;
         if (this.setupResponseOrdering && !this.sessions.has(sessionId)) this.clientDelivery.beginSessionSetup(sessionId);
         const v2 = AcpV2Connection.of(this.connection)!;
         const scopes = () => [sessionId, ...this.subagentAssociations.forRoot(sessionId).map(child => child.sessionId)];
@@ -2384,13 +2447,37 @@ export class CodexAcpServer {
                 await this.resumeSession(request);
                 await this.snapshotSessionStateV2(sessionId);
             } else {
-                await v2.replay.run(sessionId, () => this.loadSessionAndReplayHistory(request), signal,
+                await v2.replay.run(sessionId, () => this.loadSessionAndReplayHistory(request, recent), signal,
                     scopes(), () => this.snapshotSessionStateV2(sessionId));
             }
-            return this.createSessionSetupResponseV2(this.getSessionState(sessionId));
+            const response: acpV2.ResumeSessionResponse = this.createSessionSetupResponseV2(this.getSessionState(sessionId));
+            if (recent?.before !== undefined) {
+                response._meta = {...response._meta, [SESSION_HISTORY_CAPABILITY]: {before: recent.before}};
+            }
+            return response;
         } finally {
             v2.setBackgroundSync(scopes(), false);
         }
+    }
+
+    async readOlderHistory(sessionId: string, cursor: string): Promise<{updates: acpV2.SessionUpdate[]; before: string | null}> {
+        const state = this.getSessionState(sessionId);
+        const page = await this.runWithProcessCheck(() => this.codexAcpClient.appServerClient.threadItemsList({
+            threadId: sessionId, cursor, limit: HISTORY_PAGE_SIZE, sortDirection: "desc",
+        }));
+        const updates: acpV2.SessionUpdate[] = [];
+        const cursors = new ReplayCursors();
+        const entries = (async function* () { yield page.data.reverse(); })();
+        const filteredEntries = historyEntries(withoutDuplicateReviewText(entries), cursors, true);
+        for await (const items of itemsOfEntries(filteredEntries)) {
+            for (const item of items) {
+                for (const update of await this.createHistoryUpdates(item, state)) {
+                    updates.push(...toV2SessionUpdates(update).filter(event =>
+                        event.sessionUpdate !== "terminal_update" && event.sessionUpdate !== "terminal_output_chunk"));
+                }
+            }
+        }
+        return {updates, before: page.nextCursor};
     }
 
     private async snapshotSessionStateV2(sessionId: string): Promise<void> {
@@ -2403,6 +2490,7 @@ export class CodexAcpServer {
                 await state.subagents.snapshotBackground((threadId, childId, idle) => state.asyncTasks.snapshot(threadId, childId, idle));
             }
             await v2.snapshotSessionInfo(sessionId, state.sessionTitle);
+            if (this.codexAcpClient.sessionOutputs) await this.publishSessionOutputLinks(sessionId, v2);
             v2.setBackgroundSync([sessionId], false);
             await v2.snapshotForegroundState(sessionId);
         });
@@ -2669,18 +2757,35 @@ export class CodexAcpServer {
         if (appServer) await appServer;
         logger.log("Deleting session...", {sessionId: params.sessionId});
         const sessionId = params.sessionId;
+        const outputs = this.codexAcpClient.sessionOutputs;
+        const home = this.codexAcpClient.getHomePath();
+        const receipt = this.protocolVersion === 2 && outputs && home && params._meta?.[DELETE_RECEIPT_CAPABILITY] === true;
+        if (outputs && !outputSession.safeParse(params).success) {
+            throw RequestError.invalidParams(undefined, "Invalid session ID");
+        }
         const shouldCloseLocalSession = this.hasLocalSession(sessionId);
 
         this.beginSessionCloseFence(sessionId);
         try {
+            if (receipt && !await outputs.prepareDeletion(home, sessionId, () => this.runWithProcessCheck(async () => {
+                try {
+                    const {thread} = await this.codexAcpClient.appServerClient.threadRead({threadId: sessionId, includeTurns: false});
+                    return thread.id === sessionId;
+                } catch (error) {
+                    if (isMissingThreadError(error)) return false;
+                    throw error;
+                }
+            }))) return {_meta: {[DELETE_RECEIPT_CAPABILITY]: {status: "not_found"}}};
+
             if (shouldCloseLocalSession) {
                 await this.closeSession({sessionId});
             } else {
                 this.bumpSessionGeneration(sessionId);
             }
 
-            if (this.sessionIndex.enabled) {
-                await this.sessionIndex.deleteThread(sessionId, this.protocolVersion === 2 || shouldCloseLocalSession);
+            if (this.sessionIndex.enabled || outputs) {
+                await this.sessionIndex.deleteThread(sessionId, !!outputs || this.protocolVersion === 2 || shouldCloseLocalSession);
+                await outputs?.remove(sessionId);
             } else {
                 await this.runWithProcessCheck(() => this.codexAcpClient.deleteSession(sessionId));
             }
@@ -2689,7 +2794,7 @@ export class CodexAcpServer {
             this.endSessionCloseFence(sessionId);
         }
 
-        return {};
+        return receipt ? {_meta: {[DELETE_RECEIPT_CAPABILITY]: {status: "deleted"}}} : {};
     }
 
     private hasLocalSession(sessionId: string): boolean {
@@ -4261,7 +4366,8 @@ export class CodexAcpServer {
     }
 
     private async getOrCreateSessionWithHistory(
-        request: WithAcpMcpServers<acp.LoadSessionRequest>
+        request: WithAcpMcpServers<acp.LoadSessionRequest>,
+        recent?: RecentHistory,
     ): Promise<{
         sessionId: SessionId;
         modelState: LegacySessionModelState;
@@ -4314,7 +4420,7 @@ export class CodexAcpServer {
                     mcpServerStartupVersion = readMcpServerStartupVersion();
                     return this.codexAcpClient.loadSession(request, () => {
                         subscribed = true;
-                    }, previousInstructions, this.liveSessionOptions(this.sessions.get(request.sessionId)));
+                    }, previousInstructions, this.liveSessionOptions(this.sessions.get(request.sessionId)), recent);
                 });
             } catch (err) {
                 // An auth error that is known within the grace time comes first, as it did when the check ran
@@ -4444,6 +4550,7 @@ export class CodexAcpServer {
         history: AsyncIterable<ThreadItemEntry[]>,
         sessionState: HistoryReplayState = this.getSessionState(sessionId),
         isOpen?: () => boolean,
+        recent = false,
     ): Promise<void> {
         const delivery = sessionState.delivery ?? this.clientDelivery;
         const session = new ACPSessionConnection(delivery.asClientConnection(), sessionId);
@@ -4457,7 +4564,7 @@ export class CodexAcpServer {
         if (firstPage.length > 0) sessionState.hasTurn = true;
         const cursors = new ReplayCursors();
         // The first user message of the first page names the session.
-        await this.publishThreadHistoryTitle(session, sessionState, thread, firstPage.map(entry => entry.item));
+        await this.publishThreadHistoryTitle(session, sessionState, thread, recent ? [] : firstPage.map(entry => entry.item));
         const entryPages = withoutDuplicateReviewText(pagesStartingWith(firstPage, pages));
         // Hiding the `/review` reviewer prompt is a v2-only change (user decision): v1 keeps
         // showing it, as it always has.
@@ -5620,6 +5727,10 @@ export class CodexAcpServer {
                     logger.error(`Failed to close tools for failed work in session ${sessionId}`, error);
                 }
             }
+            const v2 = AcpV2Connection.of(this.connection);
+            if (v2 && this.codexAcpClient.sessionOutputs && response.stopReason === "end_turn" && failure === null) {
+                await this.publishSessionOutputLinks(sessionId, v2);
+            }
             await sendState(toV2IdleState(response, failure));
         };
         return await new Promise<acpV2.PromptResponse>((resolve, reject) => {
@@ -6610,6 +6721,32 @@ export class CodexAcpServer {
                 throw new RequestError(requestErrorCode, `Codex process has exited with code ${exitCode}${detail}`);
             }
             throw err;
+        }
+    }
+
+    async controlCloudTurn(request: CloudTurnControl): Promise<unknown> {
+        await this.ensureAppServer();
+        const client = this.codexAcpClient;
+        const rpc = client.appServerClient;
+        return this.runWithProcessCheck(async () => {
+            if (request.action === "interrupt") {
+                return rpc.turnInterrupt({threadId: request.sessionId, turnId: request.turnId});
+            }
+            return rpc.turnSteer({threadId: request.sessionId, expectedTurnId: request.turnId,
+                clientUserMessageId: request.clientUserMessageId, input: request.input});
+        }, client);
+    }
+
+    async codexCloudSettings(request: CodexCloudSettingsRequest): Promise<unknown> {
+        await this.ensureAppServer();
+        const client = this.codexAcpClient;
+        try {
+            return await this.runWithProcessCheck(() => callCodexCloudSettings(client.appServerClient, request), client);
+        } catch (error) {
+            if (error instanceof ResponseError) {
+                throw new RequestError(error.code, error.message, error.data);
+            }
+            throw error;
         }
     }
 

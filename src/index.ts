@@ -13,6 +13,7 @@ import {runLoginCommand} from "./login";
 import {runCodexCli} from "./CodexCli";
 import {prepareCodexHookConfig} from "./CodexHookConfig";
 import {createAcpAgentRouter} from "./AcpAgentRouter";
+import {writeFileSync} from "node:fs";
 import type {AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
 import type {McpOverAcpToHttp} from "./McpServerConfig";
 
@@ -77,6 +78,22 @@ function startAcpServer() {
     };
     const supervisor = new CodexAppServerSupervisor(codexProcessState);
     codexProcessState.supervisor = supervisor;
+    const pidFile = process.env["CODEX_APP_SERVER_PID_FILE"];
+    if (pidFile) {
+        const child = codexProcessState.connection.process;
+        if (!child.pid) throw new Error("App Server child did not start");
+        writeFileSync(pidFile, String(child.pid), {mode: 0o600});
+        // The Box Host will publish a fresh runtime instance before a restart.
+        let shuttingDown = false;
+        const shutdown = () => {
+            shuttingDown = true;
+            supervisor.shutdown();
+        };
+        // Host signals the process group. Reap App Server before the adapter exits.
+        process.on("SIGTERM", shutdown);
+        process.on("SIGINT", shutdown);
+        child.once("exit", () => process.exit(shuttingDown ? 0 : 1));
+    }
 
     process.stdin.on("close", () => {
         // Ends the stdin of the app-server, sends SIGTERM if it is still running 2 s later, and never restarts it.
@@ -98,5 +115,7 @@ function startAcpServer() {
         );
     }
 
-    createAcpAgentRouter(createAgent).connect(acpJsonStream);
+    createAcpAgentRouter(createAgent, {
+        codexCloudSettings: process.env["CODEX_ACP_CLOUD_SETTINGS"] === "1",
+    }).connect(acpJsonStream);
 }
