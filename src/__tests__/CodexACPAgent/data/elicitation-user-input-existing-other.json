@@ -50,6 +50,7 @@
       },
       "_meta": {
         "codex": {
+          "isBlocking": true,
           "autoResolutionMs": null
         }
       }

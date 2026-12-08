@@ -951,7 +951,7 @@ describe('Elicitation Events', () => {
                         required: ['next_step', 'notes'],
                     },
                     _meta: {
-                        codex: { autoResolutionMs: 60000 },
+                        codex: { autoResolutionMs: 60000, isBlocking: true },
                     },
                 }],
             }]);

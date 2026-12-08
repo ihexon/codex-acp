@@ -181,6 +181,7 @@ export function buildUserInputSchema(
             : {
                 ...base,
                 type: "string",
+                ...(question.isSecret ? {format: "password"} : {}),
             };
         if (hasOtherAnswer) {
             const noteMeta = {
@@ -193,6 +194,7 @@ export function buildUserInputSchema(
             properties[userInputNoteFieldId(question.id, questionIds)] = {
                 type: "string",
                 title: "Additional answer or note",
+                ...(question.isSecret ? {format: "password"} : {}),
                 _meta: airClient
                     ? withAirMeta({...noteMeta, [LEGACY_AIR_CUSTOM_ANSWER_KEY]: true}, AIR_CUSTOM_ANSWER_KEY, true)
                     : noteMeta,
@@ -215,11 +217,12 @@ function buildUserInputRequest(
         sessionId: params.threadId,
         toolCallId: params.itemId,
         mode: "form",
-        message: "Codex needs your input to continue.",
+        message: params.isBlocking === false ? "Codex has a question." : "Codex needs your input to continue.",
         requestedSchema: buildUserInputSchema(params.questions, clientCapabilities, true),
         _meta: {
             codex: {
-                autoResolutionMs: params.autoResolutionMs,
+                isBlocking: params.isBlocking !== false,
+                autoResolutionMs: params.autoResolutionMs ?? null,
             },
         },
     };
@@ -408,12 +411,17 @@ export class CodexElicitationHandler implements ElicitationHandler {
     ): Promise<acp.CreateElicitationResponse | null> {
         const request = buildUserInputRequest(params, this.clientCapabilities);
         const signal = subagentInteractionSignal(params.threadId, this.cancellationSignal);
-        if (params.autoResolutionMs === null) {
-            return await withSubagentUserAction(params.threadId, () => this.connection.request(
-                acp.methods.client.elicitation.create,
-                request,
-                this.requestOptions(signal, true),
-            ), params.itemId);
+        const blocking = params.isBlocking !== false;
+        const v2 = AcpV2Connection.of(this.connection);
+        const send = (requestSignal?: AbortSignal) => {
+            const options = this.requestOptions(requestSignal, true);
+            const create = () => v2
+                ? v2.createElicitation(request, options, {userAction: blocking})
+                : this.connection.request(acp.methods.client.elicitation.create, request, options);
+            return blocking ? withSubagentUserAction(params.threadId, create, params.itemId, requestSignal) : create();
+        };
+        if (params.autoResolutionMs == null) {
+            return await send(signal);
         }
 
         const abortController = new AbortController();
@@ -436,11 +444,7 @@ export class CodexElicitationHandler implements ElicitationHandler {
                 };
             }
         });
-        const requestPromise = withSubagentUserAction(params.threadId, () => this.connection.request(
-            acp.methods.client.elicitation.create,
-            request,
-            this.requestOptions(abortController.signal),
-        ), params.itemId, abortController.signal);
+        const requestPromise = send(abortController.signal);
         void requestPromise.catch(() => {});
 
         try {

@@ -84,6 +84,34 @@ describe('elicitation/create over ACP v2', () => {
         expectConformingV2SessionUpdates();
     });
 
+    it.each([true, false])('uses isBlocking=%s for the foreground state and returns the original field ID', async isBlocking => {
+        const answer = deferred<acpV2.CreateElicitationResponse>();
+        const client = await connectSession(2, {
+            clientCapabilities: {elicitation: {form: {}}},
+            onElicitation: async () => answer.promise,
+        });
+        closeClient = () => client.connection.close();
+        const {finishTurn} = await startRunningPrompt(client);
+        const start = client.transcript.length;
+        const response = client.triggerApproval("item/tool/requestUserInput", {
+            threadId: sessionId, turnId, itemId: "input-1", isBlocking, autoResolutionMs: null,
+            questions: [{id: "original_id", header: "Scope", question: "What should I update?", isOther: false, isSecret: true, options: null}],
+        });
+        await vi.waitFor(() => expect(client.transcript.slice(start).some(entry => "elicitationRequest" in entry)).toBe(true));
+        expect(client.transcript.slice(start)).toContainEqual(expect.objectContaining({
+            elicitationRequest: expect.objectContaining({
+                _meta: {codex: {isBlocking, autoResolutionMs: null}},
+                requestedSchema: expect.objectContaining({properties: {
+                    original_id: expect.objectContaining({type: "string", format: "password"}),
+                }}),
+            }),
+        }));
+        expect(stateUpdates(client.transcript.slice(start))).toEqual(isBlocking ? [{state: "requires_action"}] : []);
+        answer.resolve({action: "accept", content: {original_id: "Docs"}});
+        await expect(response).resolves.toEqual({answers: {original_id: {answers: ["Docs"]}}});
+        await finishTurn();
+    });
+
     it('sends the MCP OAuth re-auth URL elicitation on the real v2 send path and accepts it', async () => {
         const client = await connectSession(2, {
             clientCapabilities: {elicitation: {url: {}}},
