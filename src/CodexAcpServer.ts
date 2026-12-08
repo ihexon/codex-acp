@@ -124,6 +124,7 @@ import {
 import type {TokenCount} from "./TokenCount";
 import {PromptTokenUsage, toPromptUsage, ZERO_TOKEN_COUNT} from "./TokenCount";
 import {CodexCommands, type PromptKind} from "./CodexCommands";
+import {attachmentRefCapability, ManagedAttachmentRefs} from "./ManagedAttachmentRefs";
 import {SteeringQueue} from "./SteeringQueue";
 import type {TurnStartReservation} from "./TurnStartReservation";
 import type {QuotaMeta} from "./QuotaMeta";
@@ -620,6 +621,7 @@ export class CodexAcpServer {
     /** Sessions with a v2 prompt that has not finished yet, including before its turn starts. */
     private readonly v2PromptsInFlight = new Set<string>();
     private readonly v2PromptKeys = new Map<string, AcpV2PromptKeys>();
+    private readonly managedAttachmentRefs = new ManagedAttachmentRefs();
     /** A cancelled Codex-initiated turn has no prompt reservation to keep later prompts behind its idle. */
     private readonly stoppingRuntimeTurns = new Map<string, {turnId: string; release(): void}>();
     private readonly instructionUpdates = new Set<string>();
@@ -1023,6 +1025,7 @@ export class CodexAcpServer {
         this.sessionIndex.configure(clientCapabilities);
         this.observeAppServer(this.codexAcpClient);
         this.publishFirstAuthStatusAfterResponse();
+        const attachmentRefs = this.managedAttachmentRefs.negotiate(params.capabilities?._meta?.[attachmentRefCapability]);
         return {
             protocolVersion: 2,
             info: {
@@ -1043,6 +1046,7 @@ export class CodexAcpServer {
                     prompt: {
                         embeddedContext: {},
                         image: {},
+                        ...(attachmentRefs && {_meta: {[attachmentRefCapability]: {version: 1}}}),
                     },
                     mcp: {
                         stdio: {},
@@ -5610,7 +5614,7 @@ export class CodexAcpServer {
             if (this.clientDelivery.sessionSetupReady(sessionId)) {
                 throw new RequestError(-32002, `Session ${sessionId} is not active`, {sessionId});
             }
-            const request = toV1PromptRequest(params);
+            const request = toV1PromptRequest(this.managedAttachmentRefs.resolve(params));
             const sessionState = this.getSessionState(sessionId);
             if (this.sessionIsClosing(sessionId)) {
                 throw RequestError.invalidRequest(`Session ${sessionId} is closing`);

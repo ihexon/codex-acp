@@ -1,4 +1,5 @@
 import {cloudInput, cloudOverrides} from "./CodexCloudPrompt";
+import {getManagedAttachment} from "./ManagedAttachmentRefs";
 import {
     type ApiKeyAuthRequest,
     CODEX_API_KEY_ENV_VAR,
@@ -1880,8 +1881,11 @@ function buildPromptItems(prompt: acp.ContentBlock[]): UserInput[] {
                 const url = isSupportedImageUrl(block.uri) ? block.uri : imageDataUrl(block);
                 return {type: "image", url};
             }
-            case "resource_link":
+            case "resource_link": {
+                const attachment = getManagedAttachment(block);
+                if (attachment?.kind === "image") return {type: "localImage", path: attachment.path};
                 return {type: "text", text: formatUriAsLink(block.name, block.uri), text_elements: []};
+            }
             case "resource": {
                 const resource = block.resource as EmbeddedResourceResource;
                 if ("text" in resource) {
