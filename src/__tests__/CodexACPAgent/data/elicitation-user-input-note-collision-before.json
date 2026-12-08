@@ -29,7 +29,8 @@
                 "isSecret": true
               }
             },
-            "type": "string"
+            "type": "string",
+            "format": "password"
           },
           "choice": {
             "title": "What should I do next?",
@@ -62,6 +63,7 @@
           "choice_note2": {
             "type": "string",
             "title": "Additional answer or note",
+            "format": "password",
             "_meta": {
               "codex": {
                 "questionId": "choice",
@@ -79,6 +81,7 @@
       },
       "_meta": {
         "codex": {
+          "isBlocking": true,
           "autoResolutionMs": null
         }
       }
