@@ -8,6 +8,7 @@ import type {SessionState} from "./CodexAcpServer";
 import {createRateLimitsMap, type RateLimitsMap} from "./RateLimitsMap";
 import type {TokenCount} from "./TokenCount";
 import {logger} from "./Logger";
+import {getManagedAttachment} from "./ManagedAttachmentRefs";
 import {MCP_COMMAND_INPUT_HINT, McpCommand} from "./mcp/McpCommand";
 import type {McpServerSignIn} from "./mcp/McpServerSignIn";
 import {createAgentTextMessageChunk} from "./ContentChunks";
@@ -303,7 +304,7 @@ export class CodexCommands {
         if (!firstBlock || firstBlock.type != "text") return null;
 
         const text = firstBlock.text.trim();
-        if (!text.startsWith("/")) return null;
+        if (!text.startsWith("/") || prompt.some(getManagedAttachment)) return null;
 
         const commandText = text.slice(1).trim();
         if (commandText.length === 0) return null;

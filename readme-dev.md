@@ -19,6 +19,7 @@ Set `CODEX_PATH` to run a different Codex binary; versions other than the one sp
 - `CODEX_APP_SERVER_ARGS` is an optional JSON array of additional arguments for the standalone server.
 - `CODEX_APP_SERVER_PID_FILE` records the managed server's PID and exits the adapter when that server exits so the Bot Host owns restart and instance registration.
 - `CODEX_ACP_MANAGED_MODEL` sets the expected model and instance for a Leina Bot.
+- `CODEX_ACP_MANAGED_INPUTS_DIR` points to the Supervisor's per-Bot read-only attachment index. The adapter negotiates the [Leina managed attachment reference](https://github.com/oomol/leina-device-rfc/blob/406fa7f976a469eabbc5e7ffee8c817f30e2497b/docs/hardware_bot_management_protocol.md#ACP-v2-附件引用扩展) when this directory is readable and the client offers it.
   When ACP `initialize` requests `_meta["com.oomol.leina/runtimeModelCheck"] = true`,
   the adapter reads the effective App Server configuration and returns a verification summary
   for that instance and target generation.
